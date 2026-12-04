@@ -269,6 +269,11 @@ type Request struct {
 	// machine where it didn't take an image (ok123now on X): its run is
 	// claude -p, with the interactive mode on all the same
 	unpasted bool
+	// webFetch, for the Claude bridge, turns on Claude Code's built-in
+	// WebFetch alongside WebSearch under the loopback guard proxy and
+	// PreToolUse hook when the client offered web search without its own
+	// fetch tool.
+	webFetch bool
 	// hourMarks has the cache marks magpie adds on Anthropic's Messages
 	// (anthropicBody) last an hour: a Responses client's (Codex's), whose
 	// turns are often more than five minutes apart and whose own vendor

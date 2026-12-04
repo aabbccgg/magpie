@@ -28,6 +28,7 @@ func TestSessionCommandsSkipStartUp(t *testing.T) {
 		{"mcp", "image"},
 		{"mcp", "nope"},
 		{"claude-mcp-helper"},
+		{"claude-webfetch-guard"},
 		{"statusline"},
 	} {
 		_ = run(args)
@@ -50,5 +51,30 @@ func TestSessionCommandsSkipStartUp(t *testing.T) {
 	_ = run([]string{"groups"})
 	if ran != 1 {
 		t.Fatalf("groups: start-up ran %d times, want 1", ran)
+	}
+}
+
+func TestClaudeWebFetchGuardCommandExits2OnBlockedURL(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString(`{"tool_name":"WebFetch","tool_input":{"url":"https://127.0.0.1:8080/secret"}}`)
+	_ = w.Close()
+	defer r.Close()
+	stdin := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = stdin })
+
+	err = run([]string{"claude-webfetch-guard"})
+	var ee exitError
+	if err == nil || ee == (exitError{}) && func() bool {
+		ok := false
+		if e, is := err.(exitError); is {
+			ee, ok = e, true
+		}
+		return !ok
+	}() || ee.code != 2 {
+		t.Fatalf("claude-webfetch-guard on loopback URL: err=%T %v, want exitError{code: 2}", err, err)
 	}
 }

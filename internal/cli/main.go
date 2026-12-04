@@ -537,6 +537,11 @@ func run(args []string) error {
 			return fasttools.Run(args[1:])
 		case "claude-mcp-helper": // internal: stdio MCP subprocess spawned by Claude Code
 			return tuitools.RunMCP(args[1:])
+		case gateway.ClaudeWebFetchGuardCommand: // internal: PreToolUse WebFetch guard hook spawned by Claude Code
+			if err := gateway.CheckClaudeWebFetchHook(os.Stdin); err != nil {
+				return exitError{code: 2, err: err}
+			}
+			return nil
 		case claudetui.Command: // internal: Claude Code's interactive mode for the bridge
 			// it ends its Claude Code and removes its files on SIGINT,
 			// SIGTERM and SIGHUP itself: magpie dying of the signal first

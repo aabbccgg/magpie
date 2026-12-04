@@ -191,40 +191,70 @@ var dialPinned = func(ctx context.Context, d *net.Dialer, network, addr string) 
 // privateDialer dials only public addresses.
 var privateDialer = guardDialer(publicAddr)
 
-// publicTransport sends a request to a public address only (see above), or
-// one fetchPrivate or also names.
-type publicTransport struct{ also []string }
+// fetchTarget is where a checked request goes: directly to pinned through
+// dialer, or through proxy (to host:port when byName, else pinned:port).
+type fetchTarget struct {
+	host   string
+	port   string
+	proxy  *url.URL
+	pinned netip.Addr
+	byName bool
+	dialer *net.Dialer
+}
 
-func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (ft fetchTarget) targetAddr() string {
+	if ft.byName {
+		return net.JoinHostPort(ft.host, ft.port)
+	}
+	return net.JoinHostPort(ft.pinned.String(), ft.port)
+}
+
+// resolveFetchTarget resolves req's host, checks every address against public
+// ranges and fetchPrivate (plus also), pins the address to dial, and decides
+// whether proxy receives the domain name or the pinned address. When
+// anthropicTLS is true (Anthropic's own HTTPS hosts on port 443 in the Claude
+// subscription guard proxy) and ForRequest returns an upstream proxy, the
+// host goes to that proxy by name without local DNS resolution, matching
+// direct proxy behaviour when local DNS cannot resolve api.anthropic.com;
+// when proxy is nil, it still resolves, checks public ranges, and pins the IP.
+func resolveFetchTarget(req *http.Request, also []string, anthropicTLS bool) (fetchTarget, error) {
 	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("%s isn't an http(s) URL", req.URL.Redacted())
+		return fetchTarget{}, fmt.Errorf("%s isn't an http(s) URL", req.URL.Redacted())
 	}
 	host := req.URL.Hostname()
 	if host == "" {
-		return nil, errors.New("the URL names no host")
+		return fetchTarget{}, errors.New("the URL names no host")
+	}
+	port := req.URL.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[req.URL.Scheme]
 	}
 	// the proxy this request would take, as any other of magpie's: chosen
 	// by the name, before it is pinned to an address
 	proxy, configured, err := netproxy.ForRequest(req)
 	if err != nil {
-		return nil, err
+		return fetchTarget{}, err
+	}
+	if anthropicTLS && proxy != nil {
+		return fetchTarget{
+			host:   host,
+			port:   port,
+			proxy:  proxy,
+			byName: true,
+		}, nil
 	}
 	var addrs []netip.Addr
 	literal := false
 	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); err == nil {
 		addrs, literal = []netip.Addr{a}, true
 	} else if addrs, err = lookupIP(req.Context(), host); err != nil {
-		return nil, err
+		return fetchTarget{}, err
 	}
 	addrs = dropLoon(addrs)
 	if len(addrs) == 0 {
-		return nil, fmt.Errorf("%s resolves to no address", host)
+		return fetchTarget{}, fmt.Errorf("%s resolves to no address", host)
 	}
-	port := req.URL.Port()
-	if port == "" {
-		port = map[string]string{"http": "80", "https": "443"}[req.URL.Scheme]
-	}
-	allow := allowFor(pt.also)
+	allow := allowFor(also)
 	named := allow.host(host, port)
 	// a name a fake-IP resolver answered (fakeAnswer) is carried by the
 	// TUN when dialled directly, its address pinned, or by a proxy on
@@ -232,13 +262,13 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	fake := !literal && fakeAnswer(addrs)
 	if !named && !allAllowed(allow, addrs) {
 		if !fake {
-			return nil, errPrivateAddress
+			return fetchTarget{}, errPrivateAddress
 		}
 		if proxy != nil && !onThisComputer(proxy) {
 			// a proxy elsewhere has no fake-IP resolver of ours to ask:
 			// neither the name nor the address is known to reach the
 			// host the name stands for
-			return nil, errPrivateAddress
+			return fetchTarget{}, errPrivateAddress
 		}
 	}
 	// A local or explicitly configured HTTP proxy may resolve the name
@@ -248,40 +278,57 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if proxy != nil && !literal && req.URL.Scheme == "https" && (proxy.Scheme == "http" || proxy.Scheme == "https") && (configured || onThisComputer(proxy)) {
 		byName = byName || allAllowed(fetchAllow{}, addrs)
 	}
+	pinned := addrs[0].Unmap()
+	var d *net.Dialer
+	if proxy == nil {
+		d = guardDialer(func(a netip.Addr) bool {
+			return allow.addr(a) || (named || fake) && a.Unmap() == pinned
+		})
+	}
+	return fetchTarget{
+		host:   host,
+		port:   port,
+		proxy:  proxy,
+		pinned: pinned,
+		byName: byName,
+		dialer: d,
+	}, nil
+}
+
+// publicTransport sends a request to a public address only (see above), or
+// one fetchPrivate or also names.
+type publicTransport struct{ also []string }
+
+func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ft, err := resolveFetchTarget(req, pt.also, false)
+	if err != nil {
+		return nil, err
+	}
 	var tc *tls.Config
 	if upstreamTLS != nil {
 		tc = upstreamTLS.Clone()
 	} else {
 		tc = &tls.Config{}
 	}
-	tc.ServerName = host
+	tc.ServerName = ft.host
 	t := &http.Transport{
-		Proxy:                 func(*http.Request) (*url.URL, error) { return proxy, nil },
+		Proxy:                 func(*http.Request) (*url.URL, error) { return ft.proxy, nil },
 		TLSClientConfig:       tc,
 		ForceAttemptHTTP2:     true,
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   30 * time.Second,
 		ResponseHeaderTimeout: 2 * time.Minute,
 	}
-	if proxy == nil {
-		pinned := addrs[0].Unmap()
-		d := guardDialer(func(a netip.Addr) bool {
-			return allow.addr(a) || (named || fake) && a.Unmap() == pinned
-		})
+	if ft.proxy == nil {
 		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialPinned(ctx, d, network, addr)
+			return dialPinned(ctx, ft.dialer, network, addr)
 		}
 	}
 	out := req.Clone(req.Context())
-	if byName {
-		// the proxy resolves the name itself: it is the fake-IP resolver
-		// (or carried by it), and a fake address pinned here is one it
-		// can't route (h4rk8s on #2593: CONNECT by the name went through,
-		// by its 198.18 address didn't)
-		out.URL.Host = net.JoinHostPort(host, port)
-	} else {
-		out.URL.Host = net.JoinHostPort(addrs[0].Unmap().String(), port)
-	}
+	// the proxy resolves the name itself when byName is true (a fake-IP
+	// resolver on this computer, #2593, or a local/configured HTTP proxy
+	// on purely public HTTPS, #7869); else it receives the pinned address.
+	out.URL.Host = ft.targetAddr()
 	out.Host = req.Host
 	if out.Host == "" {
 		out.Host = req.URL.Host
@@ -292,7 +339,7 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// answer it; https://, and any URL through SOCKS, keep the name). The
 	// name given on purpose (byName) is the one checked, never a Host of
 	// the caller's own.
-	if proxy != nil && req.URL.Scheme == "http" && (proxy.Scheme == "http" || proxy.Scheme == "https") {
+	if ft.proxy != nil && req.URL.Scheme == "http" && (ft.proxy.Scheme == "http" || ft.proxy.Scheme == "https") {
 		out.Host = out.URL.Host
 	}
 	return t.RoundTrip(out)

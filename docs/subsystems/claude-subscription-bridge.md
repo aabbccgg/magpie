@@ -52,11 +52,36 @@ it is too old, with its version and path, and how to update it
 
 A run is started with `--dangerously-skip-permissions` (`claudeCLIArgs`):
 its only tools are magpie's MCP ones, answered by the client, and
-Anthropic's web search. When a client offers web search, Claude Code runs
+Anthropic's web search (plus Claude Code's built-in `WebFetch` when the
+turn runs `WebSearch` for a client rather than for magpie's own searcher
+sub-request and the client offers no URL-fetching tool of its own,
+`clientOffersFetch`). When a client offers web search, Claude Code runs
 its own `WebSearch` without magpie's `web_search` added beside it, unless
 Settings asks magpie to search for every model (`settings.SearchAll`,
 `magpieSearches`): then only magpie's `web_search` is offered and Claude
-Code's `WebSearch` stays off (`TestClaudeWebSearchUsesOwnUnlessSearchAll`).
+Code's `WebSearch` and `WebFetch` stay off
+(`TestClaudeWebSearchUsesOwnUnlessSearchAll`,
+`TestClaudeWebFetchEnabledWithGuardOnClientSearch`). When `WebFetch` is
+enabled, its outbound URLs are held to public addresses and
+`settings.json`'s `fetchPrivate` by two layers sharing
+[`resolveFetchTarget`](../../internal/gateway/image_fetch_guard.go)
+(`claude_webfetch_guard.go`): a loopback HTTP/CONNECT guard proxy per
+proxy choice (`claudeGuardProxy`, given in `HTTPS_PROXY`/`HTTP_PROXY`/
+`ALL_PROXY` with `NO_PROXY` emptied so every initial connection and
+redirect passes through it, while the user's own proxy and bypass list
+apply inside `netproxy.ForRequest`; Anthropic's HTTPS endpoints on port
+443 go by name to an upstream proxy without local DNS resolution, and
+when `proxy == nil` still resolve, pass the public-address check, and pin
+the IP), and a `PreToolUse` `WebFetch` hook (`magpie claude-webfetch-guard`,
+which exits 2 on a disallowed URL: on Claude Code 2.1.336 exit 1, a
+timeout and a missing hook program all fail open). Whether `WebFetch` can
+run (`canEnableClaudeWebFetch`) is checked in `serveSubscriptionAs` before
+`nextTurn` and `match`: if the guard proxy cannot listen (or Claude Code
+runs in NAT-mode WSL without shared loopback), `webFetch` stays false so
+the turn falls back to `WebSearch` alone with its normal `proxied`
+environment and later turns in the conversation reuse the parked run
+(`TestClaudeWebFetchGuardListenerFailureFallsBackAndReusesRun`).
+Both `turnKey` and `newLooseTurn` include whether `WebFetch` is on.
 Claude Code run as root refuses that flag ("cannot
 be used with root/sudo privileges") unless `IS_SANDBOX` is `1` or
 `CLAUDE_CODE_BUBBLEWRAP` is set, so a run as root, magpie's own euid 0 or
@@ -226,9 +251,9 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   `-p`, the stream-json formats, `--verbose`,
   `--include-partial-messages`, `--thinking-display`,
   `--dangerously-skip-permissions` and `--no-session-persistence` go;
-  `--permission-mode default --allowedTools mcp__magpie[,WebSearch]
+  `--permission-mode default --allowedTools mcp__magpie[,WebSearch[,WebFetch]]
   --no-chrome` come. Permissions are not skipped: only magpie's MCP tools
-  (and the web search `-p` was given) are allowed, and nothing else is
+  (and the web tools `-p` was given) are allowed, and nothing else is
   offered (`--tools ""`). A new session is given `--session-id`;
 - starts Claude Code in a pseudo-terminal of its own (200x50), no tmux,
   and answers what it asks of the terminal. The terminal is

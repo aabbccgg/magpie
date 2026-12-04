@@ -819,7 +819,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":""}'
 		gotMCP, _ := os.ReadFile(mcpOut)
 		return string(gotOwn), strings.TrimSpace(string(gotMCP))
 	}
-	if own, mcp := runCLI(context.Background(), false, ""); own != "WebSearch" || mcp != "[]" {
+	if own, mcp := runCLI(context.Background(), false, ""); own != "WebSearch,WebFetch" || mcp != "[]" {
 		t.Fatalf("CLI with SearchAll off: --tools=%q tools.json=%s", own, mcp)
 	}
 	if own, mcp := runCLI(context.Background(), true, "off"); own != "" || !strings.Contains(mcp, `"name":"web_search"`) {
