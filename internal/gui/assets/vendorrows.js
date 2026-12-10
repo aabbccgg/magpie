@@ -10,6 +10,12 @@ window.vendorRows = function rows(at, d, p) {
     cb.onchange = () => { d.imageFilesOff = !cb.checked; };
     at.before(...field(t("Images"), tk, t("Off: an agent's images are sent inline on every turn.")));
   }
+  if (p.takesNativeFetch) {
+    const [tk, cb] = tick(t("Web fetch in native search"), !!d.nativeFetch);
+    tk.classList.add("native-fetch");
+    cb.onchange = () => { d.nativeFetch = cb.checked; };
+    at.before(...field(t("Web search"), tk, t("Off: search turns run plain web search without reading pages. On: uses DeepSeek's own web tools and Fetch API.")));
+  }
   // off by default; a service_tier the client or Extra body sends wins
   if (p.takesFlex) {
     const [tk, cb] = tick(t("Flex (low priority)"), !!d.flex);
